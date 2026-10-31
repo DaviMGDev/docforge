@@ -17,6 +17,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional
 import litellm
 litellm.telemetry = False
+litellm.turn_off_message_logging = True
 
 from docforge.exceptions import LlmInferenceException, LlmTruncationException, MissingApiKeyException
 from docforge.logging import get_logger

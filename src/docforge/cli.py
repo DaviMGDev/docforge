@@ -40,10 +40,28 @@ from docforge.models.cli_options import (
     RangeSpec,
     parse_output_formats,
 )
-from docforge.exceptions import DiskWriteException
+from docforge.exceptions import DiskWriteException, EncryptedPdfException
 from docforge.pipeline import PipelineRunner
 from docforge.stages.extract import open_pdf_document
 from docforge.stages.partition import parse_page_selection
+
+def _drain_and_close_event_loop(loop: asyncio.AbstractEventLoop) -> None:
+    """Cancel lingering background tasks and cleanly close the event loop."""
+    if loop.is_closed():
+        return
+    try:
+        pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+        if pending:
+            for task in pending:
+                task.cancel()
+            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        loop.run_until_complete(loop.shutdown_asyncgens())
+    except Exception:
+        pass
+    finally:
+        if not loop.is_closed():
+            loop.close()
+
 
 app = typer.Typer(
     name="docforge",
@@ -219,6 +237,9 @@ def convert(
         early_doc = open_pdf_document(input_pdf)
         total_source_pages = len(early_doc)
         early_doc.close()
+    except EncryptedPdfException as e:
+        err_console.print(f"[red]Error: PDF is password-protected: {e}[/red]")
+        sys.exit(3)
     except CorruptedPdfException as e:
         err_console.print(f"[red]{e}[/red]")
         sys.exit(2)
@@ -273,7 +294,7 @@ def convert(
         )
     except DiskWriteException as e:
         err_console.print(f"[red]Error: {e}[/red]")
-        sys.exit(2)
+        sys.exit(1)
 
     range_spec = RangeSpec(raw_input=pages, normalized_pages=[]) if pages else None
 
@@ -534,7 +555,6 @@ def convert(
             if out_json:
                 console.print(f"  AST JSON: [bold]{out_json}[/bold]")
 
-        loop.close()
         sys.exit(0)
 
     except MissingApiKeyException as e:
@@ -545,6 +565,10 @@ def convert(
         progress.stop()
         err_console.print(f"[red]Error: {e}[/red]")
         sys.exit(1)
+    except EncryptedPdfException as e:
+        progress.stop()
+        err_console.print(f"[red]Error: PDF is password-protected: {e}[/red]")
+        sys.exit(3)
     except CorruptedPdfException as e:
         progress.stop()
         err_console.print(f"[red]{e}[/red]")
@@ -564,6 +588,8 @@ def convert(
         else:
             err_console.print(f"[red]Error: {e}[/red]")
         sys.exit(1)
+    finally:
+        _drain_and_close_event_loop(loop)
 
 
 def main():

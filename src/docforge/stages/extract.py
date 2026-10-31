@@ -11,7 +11,11 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 import pymupdf as fitz
 
-from docforge.exceptions import CorruptedPdfException, InvalidPageRangeException
+from docforge.exceptions import (
+    CorruptedPdfException,
+    EncryptedPdfException,
+    InvalidPageRangeException,
+)
 from docforge.logging import get_logger
 from docforge.models.pipeline import (
     AssetRecord,
@@ -46,12 +50,12 @@ def open_pdf_document(pdf_path: str) -> fitz.Document:
         if doc.is_encrypted:
             # Check if decryptable with empty password
             if not doc.authenticate(""):
-                raise CorruptedPdfException(f"Encrypted PDF requires password: {pdf_path}")
+                raise EncryptedPdfException(f"Encrypted PDF requires password: {pdf_path}")
         if len(doc) == 0:
             raise CorruptedPdfException("Error: Corrupted PDF file (zero pages)")
         return doc
     except Exception as e:
-        if isinstance(e, (CorruptedPdfException, FileNotFoundError)):
+        if isinstance(e, (EncryptedPdfException, CorruptedPdfException, FileNotFoundError)):
             raise
         # Attempt repair by opening with fitz flags if possible
         try:

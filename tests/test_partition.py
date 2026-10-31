@@ -54,6 +54,19 @@ def test_out_of_bounds_raises_exception():
     with pytest.raises(InvalidPageRangeException):
         parse_page_selection("501", 500)
 
+    with pytest.raises(InvalidPageRangeException):
+        parse_page_selection("60-100", 50)
+
+
+def test_print_style_ranges_clamp_on_partial_overlap():
+    # 1-100 on 50 pages clamps to 1-50
+    assert parse_page_selection("1-100", 50) == list(range(1, 51))
+    # 10-60 on 50 pages clamps to 10-50
+    assert parse_page_selection("10-60", 50) == list(range(10, 51))
+    # Multiple overlapping tokens with clamping
+    assert parse_page_selection("1-5, 45-100", 50) == [1, 2, 3, 4, 5] + list(range(45, 51))
+
+
 
 def test_zero_indexed_print_range_gives_actionable_guidance():
     with pytest.raises(InvalidPageRangeException) as excinfo:

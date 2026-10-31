@@ -35,6 +35,31 @@ def test_corrupted_pdf_exit_code(tmp_path):
     assert "Corrupted PDF" in result.stderr or "Corrupted PDF" in result.stdout
 
 
+def test_disk_write_collision_exit_code(dummy_pdf):
+    result = runner.invoke(app, [dummy_pdf, "-o", dummy_pdf])
+    assert result.exit_code == 1
+    combined = (result.stderr or "") + (result.stdout or "") + result.output
+    assert "Destination output path cannot overwrite input source PDF" in combined
+
+
+def test_encrypted_pdf_exit_code(tmp_path):
+    protected_pdf = str(tmp_path / "protected.pdf")
+    doc = fitz.open()
+    doc.new_page()
+    doc.save(
+        protected_pdf,
+        encryption=fitz.PDF_ENCRYPT_AES_256,
+        user_pw="secret",
+        owner_pw="owner",
+    )
+    doc.close()
+
+    result = runner.invoke(app, [protected_pdf])
+    assert result.exit_code == 3
+    combined = (result.stderr or "") + (result.stdout or "") + result.output
+    assert "password-protected" in combined
+
+
 def test_invalid_page_range_exit_code(dummy_pdf):
     result = runner.invoke(app, [dummy_pdf, "-p", "50-60"])
     assert result.exit_code == 4
@@ -153,4 +178,35 @@ async def test_stage1_progress_tracks_selected_pages(tmp_path):
     assert current == 2
     assert total == 2
     assert (current / total) * 100.0 == 100.0
+
+
+def test_drain_and_close_event_loop_cancels_pending_tasks():
+    import asyncio
+    import warnings
+    from docforge.cli import _drain_and_close_event_loop
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
+    async def lingering_task():
+        while True:
+            await asyncio.sleep(0.01)
+
+    task = loop.create_task(lingering_task())
+    assert not task.done()
+
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        _drain_and_close_event_loop(loop)
+
+    assert loop.is_closed()
+    assert task.cancelled() or task.done()
+    task_warnings = [
+        str(w.message)
+        for w in recorded
+        if "Task was destroyed but it is pending" in str(w.message)
+        or "was never awaited" in str(w.message)
+    ]
+    assert len(task_warnings) == 0
+
 

@@ -20,6 +20,11 @@ class CorruptedPdfException(DocForgeException):
     pass
 
 
+class EncryptedPdfException(DocForgeException):
+    """Raised when PDF file is encrypted or password-protected."""
+    pass
+
+
 class MissingApiKeyException(DocForgeException):
     """Raised when required API key for configured model is missing."""
     pass

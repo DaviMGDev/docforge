@@ -83,17 +83,22 @@ def parse_page_selection(range_str: Optional[str], total_pages: int) -> List[int
 
             if start_p > end_p:
                 raise InvalidPageRangeException(f"Start page cannot exceed end page: {token}")
-            if start_p < 1 or end_p > total_pages:
-                if start_p == 0:
-                    raise InvalidPageRangeException(
-                        f"Page range '{token}' starts at 0. Page numbers in print range notation are 1-based (e.g. '1-{end_p}'). "
-                        f"For 0-based indexing, use Python slice notation (e.g. '[:{end_p}]' or '[0:{end_p}]')."
-                    )
+
+            if start_p == 0:
+                raise InvalidPageRangeException(
+                    f"Page range '{token}' starts at 0. Page numbers in print range notation are 1-based (e.g. '1-{end_p}'). "
+                    f"For 0-based indexing, use Python slice notation (e.g. '[:{end_p}]' or '[0:{end_p}]')."
+                )
+
+            if start_p > total_pages or end_p < 1:
                 raise InvalidPageRangeException(
                     f"Page range {token} out of document bounds (1-{total_pages})"
                 )
 
-            for p in range(start_p, end_p + 1):
+            start_clamped = max(1, start_p)
+            end_clamped = min(total_pages, end_p)
+
+            for p in range(start_clamped, end_clamped + 1):
                 selected_pages.add(p)
         else:
             try:

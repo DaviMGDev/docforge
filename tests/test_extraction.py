@@ -2,7 +2,7 @@ import os
 import fitz
 import pytest
 from PIL import Image
-from docforge.exceptions import CorruptedPdfException
+from docforge.exceptions import CorruptedPdfException, EncryptedPdfException
 from docforge.stages.extract import (
     compute_file_sha256,
     open_pdf_document,
@@ -108,3 +108,20 @@ def test_corrupted_pdf_error(tmp_path):
 
     with pytest.raises(CorruptedPdfException):
         open_pdf_document(bad_pdf)
+
+
+def test_encrypted_pdf_error(tmp_path):
+    encrypted_pdf = str(tmp_path / "protected.pdf")
+    doc = fitz.open()
+    doc.new_page()
+    doc.save(
+        encrypted_pdf,
+        encryption=fitz.PDF_ENCRYPT_AES_256,
+        user_pw="secret",
+        owner_pw="owner",
+    )
+    doc.close()
+
+    with pytest.raises(EncryptedPdfException):
+        open_pdf_document(encrypted_pdf)
+

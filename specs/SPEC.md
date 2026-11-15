@@ -209,15 +209,15 @@ Each request presents the multimodal model with:
   - Figures and charts matching page images are mapped to entries in the asset manifest.
   - Emitted as `ImageBlock` referencing the exact disk asset path: `![Figure caption](assets/asset_p1_01.png)`.
 
-#### 3.4.4 Resilience & Retry Protocol
+#### 3.4.4 Resilience, Retry Protocol & Fail-Closed Architecture
 - Wrapped with `tenacity.retry`:
   - Retries on HTTP 429 (Rate Limit), 500, 502, 503, 504, and network timeouts.
   - Exponential backoff with jitter: $t_{\text{wait}} = \min(60, 2^{\text{attempt}} + \text{uniform}(0, 1))$.
   - Maximum retry attempts: **3**.
-- **Deterministic Raw Text Fallback**:
-  - If an LLM call fails after 3 retries, or if JSON parsing/validation fails repeatedly, the chunk worker does not abort the entire document.
-  - The worker switches to Fallback Mode: constructs a `DocumentChunkAST` from the raw deterministic text blocks of Stage 2.
-  - Prepends an admonition block: `> [!WARNING] Page N rendered via deterministic raw-text fallback.`
+- **Fail-Closed Policy**:
+  - If an LLM call fails repeatedly across all 3 retries, or if JSON parsing/validation fails unrecoverably, the pipeline raises `LlmInferenceException` and terminates with status code 1.
+  - To protect downstream document integrity, the pipeline **never silently degrades** to unformatted raw text.
+  - All previously completed chunks are persisted in `.cache/<pdf_hash>/chunk_{idx}.json`. Re-running the pipeline resumes immediately from the failed chunk without re-processing earlier pages.
 
 ---
 
@@ -280,6 +280,18 @@ The synthesizer builds a top-level interactive Table of Contents when `--toc` is
    - If a bookmark has no matching heading on its target page, it falls back to linking the page anchor:
      `- [Appendix B](#page-85) *(p. 85)*`
 4. **Printed TOC Transcription**: If the document contains printed TOC pages, static dotted leader lines (`Section 1 ........... 15`) are detected and converted to active markdown links.
+
+#### 3.6.3 Modular Multi-Format Exporters
+`docforge` provides a modular exporter architecture (`docforge.exporters`) capable of serializing the unified `DocumentAST` into multiple target formats:
+1. **CommonMark / GFM Markdown (`MarkdownExporter`, `--format md`)**: Standard GitHub Flavored Markdown with pipe tables, syntax-highlighted code fences, multiline list indentation, display math, and GitHub callout syntax (`> [!NOTE]`).
+2. **Unified AST JSON (`JsonExporter`, `--format json`)**: Complete machine-readable DocumentAST serialization.
+3. **Semantic HTML5 (`HtmlExporter`, `--format html`)**: Self-contained or fragment HTML5 output. Supports `--standalone` (full HTML5 shell with responsive styling and MathJax 3 rendering) and `--embed-assets` (inlines all PNG/JPEG/SVG assets as base64 data URIs for single-file sharing).
+4. **Native Typst (`TypstExporter`, `--format typ`)**: Typesets documents using Typst 0.11+ markup with native `table.cell(colspan, rowspan)` spans, `#math.equation`, `#set enum(start: N)`, and clean image blocks.
+5. **Output Partitioning & Naming**:
+   - `--split-by`: partition output into multiple files by `page`, `chapter`, or `section`.
+   - `--split-pattern`: customizable regex pattern for chapter/section division.
+   - `--output-template`: templated destination naming (e.g. `{stem}_p{page}.{ext}`).
+   - `--instructions` / `--prompt-file`: custom user prompts injected into multimodal vision parsing.
 
 ---
 
@@ -432,18 +444,25 @@ uv run docforge document.pdf \
 | :--- | :--- | :--- | :--- |
 | `INPUT_PATH` | (arg) | *Required* | Path to input PDF file |
 | `--output` | `-o` | `<basename>.md` | Path to destination output file |
-| `--format` | `-f` | `md` | Output format: `md`, `json`, `both` |
+| `--format` | `-f` | `md` | Output format: `md`, `json`, `html`, `typ`, `both` |
 | `--pages` | `-p` | `all` | Page selection range (e.g. `"1-20, 55"`, `"[0:10]"`) |
 | `--page-markers` | `-m` | `anchor` | Page delimiter format: `anchor`, `badge`, `comment`, `none` |
 | `--toc / --no-toc` | | `True` | Generate interactive Table of Contents at top |
 | `--assets-dir` | `-a` | `./assets` | Destination folder for extracted image assets |
+| `--standalone` | | `False` | Wrap HTML export in full standalone document shell |
+| `--embed-assets` | | `False` | Inline image assets as base64 data URIs in HTML export |
+| `--split-by` | | `None` | Partition export files by: `page`, `chapter`, `section` |
+| `--split-pattern` | | `None` | Custom regex pattern for chapter/section splitting |
+| `--output-template`| | `None` | Output naming template (e.g. `{stem}_p{page}.{ext}`) |
+| `--instructions` | | `None` | Custom prompt instructions for multimodal vision parsing |
+| `--prompt-file` | | `None` | Path to text file with custom prompt instructions |
 | `--chunk-size` | `-c` | `4` | Maximum pages per processing chunk (1..16, default: 4) |
 | `--adaptive-chunking / --no-adaptive` | | `True` | Dynamically downscale chunk size on dense pages |
 | `--no-stitch` | | `False` | Disable heuristic paragraph/table cross-chunk stitching |
 | `--llm-concurrency` | | `3` | Maximum concurrent LLM requests (fixed semaphore) |
-| `--model` | | `gpt-4o` | Multimodal model name (supports OpenAI, Anthropic, Gemini) |
+| `--model` | | `gemma4:cloud` | Multimodal model name (supports OpenAI, Anthropic, Gemini, Ollama) |
 | `--dpi` | | `150` | Rendering resolution for page bitmaps |
-| `--auto-bypass` | | `False` | Opt-in heuristic fast-path bypass for simple prose pages |
+| `--auto-bypass` | | `False` | (Deprecated) Emits deprecation warning; parses all pages with vision LLM |
 | `--cache-dir` | | `.cache` | Base directory for caching intermediate results |
 | `--no-cache` | | `False` | Ignore and overwrite existing cache |
 | `--verbose` | `-v` | `False` | Enable debug logging |
@@ -462,13 +481,14 @@ uv run docforge document.pdf \
 
 | Failure Mode | Trigger / Context | Recovery & Fallback Strategy |
 | :--- | :--- | :--- |
-| **Corrupted PDF / Syntax Error** | PDF header invalid or xref broken | PyMuPDF repair attempt (`doc.save(garbage=3)`). If unrecoverable, abort with `CorruptPdfException` and exit code 2. |
-| **Password Protected PDF** | Document is encrypted with user/owner password | Prompt user for `--password` or abort with `EncryptedPdfException` (exit code 3). |
+| **Corrupted PDF / Syntax Error** | PDF header invalid or xref broken | PyMuPDF repair attempt (`doc.save(garbage=3)`). If unrecoverable, abort with `CorruptedPdfException` and exit code 2. |
+| **Password Protected PDF** | Document is encrypted with user/owner password | Abort with `EncryptedPdfException` (exit code 3) providing actionable user guidance. |
+| **Destination Write Collision / Error** | Target path collides with source PDF or write fails | Abort with `DiskWriteException` (exit code 1). |
 | **Image Extraction Anomaly** | Corrupt image stream or unsupported mask | Log warning, render image area from page pixmap crop as fallback PNG. |
 | **LLM Rate Limit (HTTP 429)** | Exceeded provider RPM / TPM | Exponential backoff retry with jitter up to 3 attempts. Rich dashboard shows `[Worker N: Paused (429 Backoff)]`. |
 | **LLM Context Length Exceeded** | Chunk text/images exceed token limit | Dynamically split chunk in half (e.g., 8 pages $\to$ two 4-page chunks) and retry each sub-chunk. |
-| **LLM Invalid JSON Output** | Model outputs markdown chatter or broken JSON | Run JSON repair parser (`json_repair`). If still invalid, retry with strict json-mode prompt. After 3 retries $\to$ Fallback Mode. |
-| **LLM Outage / Network Offline** | Provider 5xx error or connection timeout | Retry 3 times. Fall back to Deterministic Raw-Text AST generation with warning admonition. Conversion completes without crashing. |
+| **LLM Invalid JSON Output** | Model outputs markdown chatter or broken JSON | Run JSON repair parser (`json_repair`). If still invalid, retry with strict json-mode prompt. After 3 retries $\to$ fail closed (`LlmInferenceException`, exit code 1). |
+| **LLM Outage / Network Offline** | Provider 5xx error or connection timeout | Retry 3 times with exponential backoff. If unrecoverable, fail closed with `LlmInferenceException` (exit code 1). Intermediate chunks cached in `.cache/<pdf_hash>/` for resumption. |
 | **User Interruption (`SIGINT`)** | User hits Ctrl+C | Workers stop accepting new chunks. In-flight completed chunks flushed to disk. Manifest marked partial. Exit code 130. |
 
 ---

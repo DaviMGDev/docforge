@@ -32,12 +32,9 @@ INTERFACE MultimodalLlmParser {
         - result.page_range == (min(page_numbers), max(page_numbers))
         - length(result.blocks) >= 0
         - all Block instances conform to DocumentChunkAST JSON Schema
-        - if LLM repeatedly fails after config.max_retries (3 attempts):
-            * result.fallback_used == true
-            * result.blocks contain RawFallbackBlock populated from raw_texts
-            * method NEVER raises uncaught network/rate-limit exception to pipeline
     RAISES:
         - ConfigurationException: if API key is missing and unresolvable from environment
+        - LlmInferenceException: if LLM inference or JSON validation repeatedly fails after config.max_retries (fails closed to protect document integrity)
 
     """
     Builds the multimodal payload conforming to provider expectations (OpenAI/Anthropic/Gemini).

@@ -20,17 +20,14 @@ INTERFACE AstStitcher {
     ) -> DocumentAST
     REQUIRES:
         - length(chunks) >= 1
-        - for i in 0..(length(chunks)-2):
-            chunks[i].chunk_index < chunks[i+1].chunk_index
     ENSURES:
+        - chunks are automatically sorted in ascending order by chunk_index
         - result.chunks_count == length(chunks)
         - result.source_pdf_hash == source_pdf_hash
         - if no_stitch == true: blocks are strictly concatenated without merging or chrome pruning
         - if no_stitch == false: boundary paragraphs/tables are healed and chrome >= 3 pages is pruned
         - all Block IDs across result.blocks are globally unique
         - heading levels are structurally monotonic (no illegal depth jumps)
-    RAISES:
-        - ChunkOrderException: if chunks are out of sequence or disjoint when contiguity was expected
 
     """
     Evaluates whether two adjacent blocks across a chunk boundary represent a single split paragraph.

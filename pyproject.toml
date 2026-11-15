@@ -5,7 +5,7 @@ description = "Multimodal document ingestion, transcription, and multi-format ex
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "pymupdf>=1.23.0",
+    "pymupdf>=1.23.0,<2.0.0",
     "litellm>=1.40.0",
     "pydantic>=2.0.0",
     "rich>=13.0.0",

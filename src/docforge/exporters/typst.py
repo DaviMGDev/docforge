@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import List, Optional
 
@@ -19,9 +20,73 @@ from docforge.models.ast import (
     MathMode,
     ParagraphBlock,
     TableBlock,
+    TableCell,
     CalloutBlock,
+    GridBlock,
+    inlines_to_markdown,
 )
 from docforge.models.cli_options import PageMarkerMode
+
+
+class HTMLTableParser(HTMLParser):
+    """Parse HTML table syntax into structured TableCell objects."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: List[List[TableCell]] = []
+        self._current_row: Optional[List[TableCell]] = None
+        self._current_cell: Optional[dict] = None
+        self._cell_text: List[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list) -> None:
+        tag = tag.lower()
+        attr_dict = dict(attrs)
+        if tag == "tr":
+            self._current_row = []
+        elif tag in ("td", "th"):
+            colspan = (
+                int(attr_dict.get("colspan", 1))
+                if str(attr_dict.get("colspan", "1")).isdigit()
+                else 1
+            )
+            rowspan = (
+                int(attr_dict.get("rowspan", 1))
+                if str(attr_dict.get("rowspan", "1")).isdigit()
+                else 1
+            )
+            align = attr_dict.get("align", "left")
+            self._current_cell = {
+                "colspan": colspan,
+                "rowspan": rowspan,
+                "align": align,
+                "is_header": (tag == "th"),
+            }
+            self._cell_text = []
+
+    def handle_data(self, data: str) -> None:
+        if self._current_cell is not None:
+            self._cell_text.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag in ("td", "th") and self._current_cell is not None:
+            content = "".join(self._cell_text).strip()
+            if self._current_cell.get("is_header") and content:
+                content = f"**{content}**"
+            cell = TableCell(
+                content=content,
+                colspan=self._current_cell["colspan"],
+                rowspan=self._current_cell["rowspan"],
+                align=self._current_cell["align"],
+            )
+            if self._current_row is not None:
+                self._current_row.append(cell)
+            self._current_cell = None
+            self._cell_text = []
+        elif tag == "tr" and self._current_row is not None:
+            if self._current_row:
+                self.rows.append(self._current_row)
+            self._current_row = None
 
 
 def escape_typst_text(text: str) -> str:
@@ -122,6 +187,19 @@ def convert_latex_to_typst_math(tex: str) -> str:
 
     s = re.sub(r"\\+(?:text|mathrm|mathbf|mathit|textbf)\{([^{}]+)\}", save_text, s)
 
+    # Multiline aligned math environments
+    s = re.sub(r"\\begin\{(?:aligned|align\*?|split|gather\*?)\}", "", s)
+    s = re.sub(r"\\end\{(?:aligned|align\*?|split|gather\*?)\}", "", s)
+
+    # Alternation and set-builder condition bar
+    s = re.sub(r"\\mid(?![a-zA-Z])", "|", s)
+
+    # Protect escaped set braces \{ and \}
+    s = s.replace(r"\{", "__LBRACE__").replace(r"\}", "__RBRACE__")
+
+    # Protect raw literal / from turning into division fractions
+    s = re.sub(r"(?<!\\)/", r"\\/", s)
+
     # Fractions
     while re.search(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", s):
         s = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1) / (\2)", s)
@@ -219,6 +297,9 @@ def convert_latex_to_typst_math(tex: str) -> str:
     # General grouping braces {...} -> (...)
     while re.search(r"\{([^{}]+)\}", s):
         s = re.sub(r"\{([^{}]+)\}", r"(\1)", s)
+
+    # Restore escaped set braces
+    s = s.replace("__LBRACE__", r"\{").replace("__RBRACE__", r"\}")
 
     # Floating superscripts: ^ without preceding base (at start, or after space/punctuation)
     s = re.sub(r"(^|[\s(\[,=+\-*/])\^", r'\1""^', s)
@@ -356,11 +437,41 @@ class TypstExporter(BaseExporter):
 
         elif block.type == BlockType.LIST:
             lines: List[str] = []
+            start_idx = block.start_index or 1
             for i, item in enumerate(block.items):
-                pfx = "+ " if block.ordered else "- "
-                lines.append(f"{pfx}{format_typst_content(item.content)}")
+                current_num = i + start_idx
+                pfx = f"{current_num}. " if block.ordered else "- "
+                indent_str = " " * len(pfx)
+
+                if getattr(item, "blocks", None) and len(item.blocks) > 0:
+                    first_text = ""
+                    if getattr(item, "inlines", None) and len(item.inlines) > 0:
+                        first_text = format_typst_content(inlines_to_markdown(item.inlines))
+                    elif item.content:
+                        first_text = format_typst_content(item.content.split("\n\n")[0])
+                    if first_text:
+                        lines.append(f"{pfx}{first_text}")
+                    child_lines = []
+                    for cb in item.blocks:
+                        rendered_cb = self.render_block(cb).rstrip()
+                        for c_line in rendered_cb.splitlines():
+                            child_lines.append(f"{indent_str}{c_line}" if c_line.strip() else "")
+                    if not first_text and child_lines:
+                        child_lines[0] = f"{pfx}{child_lines[0].lstrip()}"
+                    lines.extend(child_lines)
+                else:
+                    formatted_item = format_typst_content(item.content)
+                    item_lines = formatted_item.split("\n")
+                    lines.append(f"{pfx}{item_lines[0]}")
+                    for sl in item_lines[1:]:
+                        lines.append(f"{indent_str}{sl}" if sl.strip() else "")
+
                 for sub in item.sub_items:
-                    lines.append(f"  - {format_typst_content(sub.content)}")
+                    formatted_sub = format_typst_content(sub.content)
+                    sub_lines = formatted_sub.split("\n")
+                    lines.append(f"  - {sub_lines[0]}")
+                    for sl in sub_lines[1:]:
+                        lines.append(f"    {sl}" if sl.strip() else "")
             return "\n".join(lines) + "\n"
 
         elif block.type == BlockType.CODE:
@@ -380,22 +491,58 @@ class TypstExporter(BaseExporter):
                 return f"${math_expr}$"
 
         elif block.type == BlockType.TABLE:
-            col_count = len(block.header) if block.header else (len(block.rows[0]) if block.rows else 1)
-            col_count = max(col_count, 1)
+            # Handle complex_cells or raw_html with colspan/rowspan
+            effective_complex: Optional[List[List[TableCell]]] = block.complex_cells
+            if not effective_complex and block.raw_html and not block.header and not block.rows:
+                try:
+                    parser = HTMLTableParser()
+                    parser.feed(block.raw_html)
+                    if parser.rows:
+                        effective_complex = parser.rows
+                except Exception:
+                    pass
 
             cells: List[str] = []
-            if block.header:
-                for h in block.header:
-                    formatted_h = format_typst_content(h.strip(), in_table=True)
-                    if formatted_h.startswith("*") and formatted_h.endswith("*"):
-                        cells.append(f"  [{formatted_h}],")
-                    else:
-                        cells.append(f"  [* {formatted_h} *],")
-            if block.rows:
-                for row in block.rows:
+            if effective_complex:
+                # Calculate maximum columns across rows considering colspans
+                max_cols = 1
+                for row in effective_complex:
+                    row_cols = sum(getattr(c, "colspan", 1) or 1 for c in row)
+                    if row_cols > max_cols:
+                        max_cols = row_cols
+                col_count = max(max_cols, 1)
+
+                for row in effective_complex:
                     for cell in row:
-                        formatted_cell = format_typst_content(cell.strip(), in_table=True)
-                        cells.append(f"  [{formatted_cell}],")
+                        attrs: List[str] = []
+                        if cell.colspan and cell.colspan > 1:
+                            attrs.append(f"colspan: {cell.colspan}")
+                        if cell.rowspan and cell.rowspan > 1:
+                            attrs.append(f"rowspan: {cell.rowspan}")
+                        if cell.align and cell.align.lower() in ("center", "right", "top", "bottom"):
+                            attrs.append(f"align: {cell.align.lower()}")
+                        attr_str = f"({', '.join(attrs)})" if attrs else ""
+                        formatted_cell = format_typst_content(cell.content.strip(), in_table=True)
+                        if attr_str:
+                            cells.append(f"  table.cell{attr_str}[{formatted_cell}],")
+                        else:
+                            cells.append(f"  [{formatted_cell}],")
+            else:
+                col_count = len(block.header) if block.header else (len(block.rows[0]) if block.rows else 1)
+                col_count = max(col_count, 1)
+
+                if block.header:
+                    for h in block.header:
+                        formatted_h = format_typst_content(h.strip(), in_table=True)
+                        if formatted_h.startswith("*") and formatted_h.endswith("*"):
+                            cells.append(f"  [{formatted_h}],")
+                        else:
+                            cells.append(f"  [* {formatted_h} *],")
+                if block.rows:
+                    for row in block.rows:
+                        for cell in row:
+                            formatted_cell = format_typst_content(cell.strip(), in_table=True)
+                            cells.append(f"  [{formatted_cell}],")
 
             cells_joined = "\n".join(cells)
             if block.caption:
@@ -451,9 +598,8 @@ class TypstExporter(BaseExporter):
 
                 if not fallback_found and not path_obj.exists():
                     clean_name = escape_typst_text(path_obj.name)
-                    caption_text = block.caption or block.alt_text or ""
-                    if caption_text:
-                        cap_formatted = format_typst_content(caption_text)
+                    if block.caption:
+                        cap_formatted = format_typst_content(block.caption)
                         return (
                             f"#figure(\n"
                             f"  rect(width: 100%, height: 60pt, stroke: 0.5pt + gray, fill: rgb(\"f8fafc\"), radius: 4pt)[\n"
@@ -475,11 +621,24 @@ class TypstExporter(BaseExporter):
                     )
 
             path_esc = escape_typst_string(actual_path)
-            if block.caption or block.alt_text:
-                caption_text = block.caption or block.alt_text or ""
-                cap_formatted = format_typst_content(caption_text)
-                return f'#figure(\n  image("{path_esc}"),\n  caption: [{cap_formatted}]\n)\n'
-            return f'#image("{path_esc}")\n'
+            img_args = [f'"{path_esc}"']
+            if block.alt_text:
+                img_args.append(f'alt: "{escape_typst_string(block.alt_text)}"')
+
+            if block.bbox and (block.bbox.x1 - block.bbox.x0) > 0:
+                w_pt = round(block.bbox.x1 - block.bbox.x0, 1)
+                if w_pt < 500:
+                    img_args.append(f"width: {w_pt}pt")
+            elif block.width_px and block.width_px > 0:
+                if block.width_px <= 400:
+                    w_pt = round(block.width_px * 72 / 150, 1)
+                    img_args.append(f"width: {w_pt}pt")
+
+            img_call = f"image({', '.join(img_args)})"
+            if block.caption:
+                cap_formatted = format_typst_content(block.caption)
+                return f"#figure(\n  {img_call},\n  caption: [{cap_formatted}]\n)\n"
+            return f"#{img_call}\n"
 
         elif block.type == BlockType.CALLOUT:
             c_type = block.callout_type.value if hasattr(block.callout_type, "value") else str(block.callout_type)
@@ -509,6 +668,25 @@ class TypstExporter(BaseExporter):
 
         elif block.type == BlockType.THEMATIC_BREAK:
             return "#line(length: 100%)\n"
+
+        elif block.type == BlockType.GRID:
+            cols_count = max(getattr(block, "columns", len(block.cells)), 1)
+            cols_spec = f"({', '.join(['1fr'] * cols_count)})"
+            cell_outputs: List[str] = []
+            for col in block.cells:
+                col_inner = []
+                for cb in col:
+                    rendered_cb = self.render_block(cb).rstrip()
+                    if rendered_cb:
+                        col_inner.append(rendered_cb)
+                content_str = "\n".join(col_inner)
+                indented = "\n".join(f"    {l}" if l.strip() else "" for l in content_str.splitlines())
+                cell_outputs.append(f"  [\n{indented}\n  ],")
+            joined_cells = "\n".join(cell_outputs)
+            if block.caption:
+                cap = format_typst_content(block.caption)
+                return f"#figure(\n  grid(\n    columns: {cols_spec},\n    gutter: 1.5em,\n{joined_cells}\n  ),\n  caption: [{cap}]\n)\n"
+            return f"#grid(\n  columns: {cols_spec},\n  gutter: 1.5em,\n{joined_cells}\n)\n"
 
         return ""
 

@@ -6,6 +6,7 @@ import base64
 import html
 import mimetypes
 import os
+import re
 from pathlib import Path
 from typing import List, Optional
 
@@ -23,6 +24,15 @@ from docforge.models.ast import (
     ParagraphBlock,
     TableBlock,
     CalloutBlock,
+    Inline,
+    StrInline,
+    StrongInline,
+    EmphInline,
+    CodeInline,
+    MathInline,
+    LinkInline,
+    LinebreakInline,
+    GridBlock,
 )
 from docforge.models.cli_options import PageMarkerMode
 from docforge.models.toc import TocItem
@@ -104,6 +114,18 @@ pre {
   font-size: 85%;
   line-height: 1.45;
   border: 1px solid var(--border-color);
+}
+
+.grid-container {
+  display: grid;
+  gap: 1.5rem;
+  margin: 1.5rem 0;
+}
+
+@media (max-width: 640px) {
+  .grid-container {
+    grid-template-columns: 1fr !important;
+  }
 }
 
 code {
@@ -232,6 +254,83 @@ def encode_image_base64(image_path: str, assets_dir: Optional[Path] = None) -> O
     return None
 
 
+def balance_math_delimiters(text: str) -> str:
+    """Ensure unclosed inline math spans before display math or linebreaks are closed."""
+    def _close_unclosed_dollar(m: re.Match) -> str:
+        return "$" + m.group(1).rstrip() + "$"
+    return re.sub(r"(?<![\$\\])\$([^\$\n]+?)(?=\s*\$\$)", _close_unclosed_dollar, text)
+
+
+def format_html_content(text: str) -> str:
+    """Parse CommonMark inline formatting into semantic HTML elements with balanced math."""
+    if not text:
+        return ""
+    text = balance_math_delimiters(text)
+
+    # 1. Fenced code blocks ```lang ... ```
+    def _replace_fenced_code(m: re.Match) -> str:
+        lang = m.group(1).strip()
+        code = m.group(2)
+        class_attr = f' class="language-{html.escape(lang)}"' if lang else ""
+        return f'<pre><code{class_attr}>{html.escape(code.rstrip())}</code></pre>'
+
+    text = re.sub(r"```([a-zA-Z0-9_-]*)\n(.*?)```", _replace_fenced_code, text, flags=re.DOTALL)
+
+    # 2. Display math $$ ... $$
+    def _replace_disp_math(m: re.Match) -> str:
+        math_content = m.group(1).strip()
+        return f'<div class="math display">\\[{html.escape(math_content)}\\]</div>'
+
+    text = re.sub(r"\$\$(.*?)\$\$", _replace_disp_math, text, flags=re.DOTALL)
+
+    # 3. Inline math $ ... $
+    def _replace_inline_math(m: re.Match) -> str:
+        math_content = m.group(1).strip()
+        return f'<span class="math inline">\\({html.escape(math_content)}\\)</span>'
+
+    text = re.sub(r"(?<![\$\\])\$([^$\n]+?)\$", _replace_inline_math, text)
+
+    # 4. Inline code `code`
+    def _replace_inline_code(m: re.Match) -> str:
+        return f"<code>{html.escape(m.group(1))}</code>"
+
+    text = re.sub(r"`([^`\n]+)`", _replace_inline_code, text)
+
+    # 5. Bold **text**
+    text = re.sub(r"\*\*([^*]+)\*\*", lambda m: f"<strong>{html.escape(m.group(1))}</strong>", text)
+
+    # 6. Italic *text*
+    text = re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)", lambda m: f"<em>{html.escape(m.group(1))}</em>", text)
+
+    # 7. Links [text](url)
+    text = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", lambda m: f'<a href="{html.escape(m.group(2))}">{html.escape(m.group(1))}</a>', text)
+
+    return text
+
+
+def inlines_to_html(inlines: List[Any]) -> str:
+    """Serialize structured Inline nodes to semantic HTML."""
+    parts: List[str] = []
+    for inl in inlines:
+        if isinstance(inl, StrInline):
+            parts.append(html.escape(inl.text))
+        elif isinstance(inl, StrongInline):
+            parts.append(f"<strong>{html.escape(inl.text)}</strong>")
+        elif isinstance(inl, EmphInline):
+            parts.append(f"<em>{html.escape(inl.text)}</em>")
+        elif isinstance(inl, CodeInline):
+            parts.append(f"<code>{html.escape(inl.code)}</code>")
+        elif isinstance(inl, MathInline):
+            parts.append(f'<span class="math inline">\\({html.escape(inl.content)}\\)</span>')
+        elif isinstance(inl, LinkInline):
+            parts.append(f'<a href="{html.escape(inl.target_url)}">{html.escape(inl.text)}</a>')
+        elif isinstance(inl, LinebreakInline):
+            parts.append("<br />")
+        else:
+            parts.append(html.escape(str(getattr(inl, "text", ""))))
+    return "".join(parts)
+
+
 class HtmlExporter(BaseExporter):
     """Exports DocumentAST to semantic HTML5 documents or fragments."""
 
@@ -248,23 +347,44 @@ class HtmlExporter(BaseExporter):
         if block.type == BlockType.HEADING:
             tag = f"h{block.level}"
             slug_attr = f' id="{html.escape(block.slug)}"' if block.slug else ""
-            return f'<{tag}{slug_attr}>{html.escape(block.content)}</{tag}>\n'
+            content_html = inlines_to_html(block.inlines) if block.inlines else format_html_content(block.content)
+            return f'<{tag}{slug_attr}>{content_html}</{tag}>\n'
 
         elif block.type == BlockType.PARAGRAPH:
-            return f'<p>{html.escape(block.content)}</p>\n'
+            content_html = inlines_to_html(block.inlines) if block.inlines else format_html_content(block.content)
+            return f'<p>{content_html}</p>\n'
 
         elif block.type == BlockType.LIST:
             tag = "ol" if block.ordered else "ul"
-            start_attr = f' start="{block.start_index}"' if block.ordered and block.start_index else ""
+            start_attr = f' start="{block.start_index}"' if block.ordered and block.start_index and block.start_index > 1 else ""
             items_html: List[str] = []
             for item in block.items:
                 sub_html = ""
                 if item.sub_items:
                     sub_tag = "ul"
-                    sub_lis = "".join(f"<li>{html.escape(s.content)}</li>" for s in item.sub_items)
+                    sub_lis = "".join(f"<li>{format_html_content(s.content)}</li>" for s in item.sub_items)
                     sub_html = f"<{sub_tag}>{sub_lis}</{sub_tag}>"
-                items_html.append(f"<li>{html.escape(item.content)}{sub_html}</li>")
+                
+                # Check for structured inlines or child blocks
+                if getattr(item, "blocks", None) and len(item.blocks) > 0:
+                    first_text = inlines_to_html(item.inlines) if getattr(item, "inlines", None) and len(item.inlines) > 0 else format_html_content(item.content.split("\n\n")[0] if item.content else "")
+                    children_html = "".join(self.render_block(cb, embed_assets=embed_assets, assets_dir=assets_dir) for cb in item.blocks)
+                    items_html.append(f"<li>{first_text}\n{children_html}{sub_html}</li>")
+                else:
+                    item_rendered = inlines_to_html(item.inlines) if getattr(item, "inlines", None) and len(item.inlines) > 0 else format_html_content(item.content)
+                    items_html.append(f"<li>{item_rendered}{sub_html}</li>")
             return f'<{tag}{start_attr}>\n' + "\n".join(items_html) + f'\n</{tag}>\n'
+
+        elif block.type == BlockType.GRID:
+            cols_count = max(getattr(block, "columns", len(block.cells)), 1)
+            col_divs: List[str] = []
+            for col in block.cells:
+                col_inner = "".join(self.render_block(cb, embed_assets=embed_assets, assets_dir=assets_dir) for cb in col)
+                col_divs.append(f'  <div class="grid-col">\n{col_inner}  </div>')
+            joined_cols = "\n".join(col_divs)
+            caption_html = f'<figcaption>{html.escape(block.caption)}</figcaption>\n' if block.caption else ""
+            style_attr = f' style="display: grid; grid-template-columns: repeat({cols_count}, 1fr); gap: 1.5rem;"'
+            return f'<div class="grid-container"{style_attr}>\n{joined_cols}\n</div>\n{caption_html}'
 
         elif block.type == BlockType.CODE:
             lang = html.escape(block.language or "")

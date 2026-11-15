@@ -7,10 +7,12 @@ from docforge.models.ast import (
     TableBlock,
     CalloutBlock,
     CalloutType,
+    ListBlock,
+    ListItem,
 )
 from docforge.models.cli_options import PageMarkerMode
 from docforge.models.toc import OutlineNode
-from docforge.stages.synthesis import emit_markdown, format_page_marker
+from docforge.stages.synthesis import emit_markdown, format_page_marker, render_single_block
 from docforge.stages.toc import generate_interactive_toc, transcribe_printed_toc
 
 
@@ -114,4 +116,68 @@ def test_callout_markdown_emission():
     md = emit_markdown(doc_ast, [], marker_mode=PageMarkerMode.NONE, include_toc=False)
     assert "> [!NOTE] **Reminder**\n> Be careful with units.\n" in md
     assert "> [!WARNING]\n> High voltage danger!\n" in md
+
+
+def test_multiline_list_markdown_indentation():
+    """Verify Issue #22: MarkdownExporter preserves list indentation for multiline continuation items."""
+    multiline_code = (
+        "Considere o seguinte trecho de código em C:\n"
+        "```c\n"
+        "for (int i = 1; i < j; i++) printf(\"%d\", i);\n"
+        "```\n"
+        "Qual é a saída gerada pelo analisador léxico?"
+    )
+    list_blk = ListBlock(
+        page=1,
+        ordered=True,
+        start_index=1,
+        items=[
+            ListItem(content=multiline_code),
+            ListItem(content="O que é uma gramática ambígua. Exemplifique."),
+        ],
+    )
+    rendered = render_single_block(list_blk)
+    lines = rendered.splitlines()
+
+    assert lines[0] == "1. Considere o seguinte trecho de código em C:"
+    assert lines[1] == "   ```c"
+    assert lines[2] == '   for (int i = 1; i < j; i++) printf("%d", i);'
+    assert lines[3] == "   ```"
+    assert lines[4] == "   Qual é a saída gerada pelo analisador léxico?"
+    assert lines[5] == "2. O que é uma gramática ambígua. Exemplifique."
+
+
+def test_markdown_grid_and_child_blocks():
+    """Verify MarkdownExporter renders GridBlock and ListItems with child blocks."""
+    from docforge.models.ast import GridBlock, StrInline, CodeBlock
+
+    grid = GridBlock(
+        page=1,
+        columns=2,
+        cells=[
+            [ParagraphBlock(page=1, content="Col A")],
+            [ParagraphBlock(page=1, content="Col B")],
+        ],
+    )
+    rendered_grid = render_single_block(grid)
+    assert "| Col 1 | Col 2 |" in rendered_grid
+    assert "Col A" in rendered_grid
+
+    lst = ListBlock(
+        page=1,
+        ordered=True,
+        start_index=1,
+        items=[
+            ListItem(
+                inlines=[StrInline(text="Item with code:")],
+                blocks=[CodeBlock(page=1, language="c", content="int y = 99;")],
+            ),
+        ],
+    )
+    rendered_list = render_single_block(lst)
+    assert "1. Item with code:" in rendered_list
+    assert "   ```c" in rendered_list
+    assert "   int y = 99;" in rendered_list
+
+
 

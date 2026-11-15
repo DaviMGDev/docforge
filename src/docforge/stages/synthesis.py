@@ -15,6 +15,7 @@ from docforge.models.ast import (
     DocumentAST,
     HeadingBlock,
     MathMode,
+    inlines_to_markdown,
 )
 from docforge.models.cli_options import PageMarkerMode
 from docforge.models.toc import TocItem
@@ -72,9 +73,36 @@ def render_single_block(block: Block) -> str:
         lines: List[str] = []
         for i, item in enumerate(block.items):
             pfx = f"{i + (block.start_index or 1)}. " if block.ordered else "- "
-            lines.append(f"{pfx}{item.content}")
+            indent = " " * len(pfx)
+            if getattr(item, "blocks", None) and len(item.blocks) > 0:
+                first_line = inlines_to_markdown(item.inlines) if getattr(item, "inlines", None) and len(item.inlines) > 0 else (item.content.split("\n\n")[0] if item.content else "")
+                if first_line:
+                    lines.append(f"{pfx}{first_line}")
+                child_lines = []
+                for cb in item.blocks:
+                    cb_rendered = render_single_block(cb).rstrip()
+                    for sl in cb_rendered.splitlines():
+                        child_lines.append(f"{indent}{sl}" if sl.strip() else "")
+                if not first_line and child_lines:
+                    child_lines[0] = f"{pfx}{child_lines[0].lstrip()}"
+                lines.extend(child_lines)
+            else:
+                item_lines = item.content.split("\n")
+                lines.append(f"{pfx}{item_lines[0]}")
+                for subsequent in item_lines[1:]:
+                    if not subsequent.strip():
+                        lines.append("")
+                    else:
+                        lines.append(f"{indent}{subsequent}")
+
             for sub in item.sub_items:
-                lines.append(f"  - {sub.content}")
+                sub_lines = sub.content.split("\n")
+                lines.append(f"  - {sub_lines[0]}")
+                for sub_line in sub_lines[1:]:
+                    if not sub_line.strip():
+                        lines.append("")
+                    else:
+                        lines.append(f"    {sub_line}")
         return "\n".join(lines) + "\n"
 
     elif block.type == BlockType.CODE:
@@ -110,6 +138,20 @@ def render_single_block(block: Block) -> str:
 
     elif block.type == BlockType.THEMATIC_BREAK:
         return "---\n"
+
+    elif block.type == BlockType.GRID:
+        cols_count = max(getattr(block, "columns", len(block.cells)), 1)
+        col_headers = [f"Col {idx + 1}" for idx in range(cols_count)]
+        row_cells = []
+        for col in block.cells:
+            col_inner = "<br>".join(render_single_block(cb).strip().replace("\n", "<br>") for cb in col)
+            row_cells.append(col_inner)
+        table_lines = [
+            "| " + " | ".join(col_headers) + " |",
+            "| " + " | ".join(["---"] * cols_count) + " |",
+            "| " + " | ".join(row_cells) + " |",
+        ]
+        return "\n".join(table_lines) + "\n\n"
 
     elif block.type == BlockType.RAW_FALLBACK:
         raise LlmInferenceException(f"Encountered invalid raw fallback block on page {block.page}")

@@ -30,6 +30,8 @@ from docforge.models.ast import (
     MathMode,
     ParagraphBlock,
     TableBlock,
+    GridBlock,
+    StrInline,
 )
 from docforge.models.cli_options import PageMarkerMode
 from docforge.models.toc import TocItem, TocSource
@@ -201,3 +203,79 @@ def test_typst_exporter(sample_ast, tmp_path):
     if shutil.which("typst"):
         proc = subprocess.run(["typst", "compile", str(out_file), str(tmp_path / "doc.pdf")], capture_output=True, text=True)
         assert proc.returncode == 0, f"Typst compile failed: {proc.stderr}"
+
+
+def test_html_exporter_inline_markdown_and_math_parity():
+    """Verify Issue #22: HtmlExporter parses bold, code, and maintains MathJax parity on multiline list items."""
+    multiline_question = (
+        "Considere o trecho em C:\n"
+        "```c\n"
+        'for (int i = 0; i < 10; i++) printf("%d", i);\n'
+        "```\n"
+        "Onde $P = \\{\n"
+        "$$\\begin{aligned} S \\to A \\end{aligned}$$\n"
+        "$\\}$"
+    )
+    ast = DocumentAST(
+        source_pdf_hash="sample_hash",
+        total_pages=1,
+        selected_pages=[1],
+        chunks_count=1,
+        stitched_at=datetime.now().isoformat(),
+        blocks=[
+            ParagraphBlock(page=1, content="This is **bold** text with `inline code` and $a + b = c$."),
+            ListBlock(
+                page=1,
+                ordered=True,
+                start_index=5,
+                items=[ListItem(content=multiline_question)],
+            ),
+        ],
+    )
+    exporter = HtmlExporter()
+    rendered = exporter.render(ast)
+
+    assert "<strong>bold</strong>" in rendered
+    assert "<code>inline code</code>" in rendered
+    assert '<span class="math inline">\\(a + b = c\\)</span>' in rendered
+    assert '<pre><code class="language-c">' in rendered
+    assert '<div class="math display">\\[\\begin{aligned} S \\to A \\end{aligned}\\]</div>' in rendered
+    assert '<span class="math inline">\\(P = \\{\\)</span>' in rendered
+    assert '<ol start="5">' in rendered
+
+
+def test_html_exporter_grid_and_child_blocks():
+    """Verify HtmlExporter renders GridBlock and ListItems with child blocks."""
+    grid = GridBlock(
+        page=1,
+        columns=2,
+        cells=[
+            [ParagraphBlock(page=1, content="Col 1")],
+            [ParagraphBlock(page=1, content="Col 2")],
+        ],
+    )
+    lst = ListBlock(
+        page=1,
+        ordered=True,
+        start_index=1,
+        items=[
+            ListItem(
+                inlines=[StrInline(text="Item with code:")],
+                blocks=[CodeBlock(page=1, language="c", content='printf("hello");')],
+            ),
+        ],
+    )
+    ast = DocumentAST(
+        source_pdf_hash="sample_hash",
+        total_pages=1,
+        selected_pages=[1],
+        chunks_count=1,
+        stitched_at=datetime.now().isoformat(),
+        blocks=[grid, lst],
+    )
+    rendered = HtmlExporter().render(ast)
+    assert '<div class="grid-container"' in rendered
+    assert '<div class="grid-col">' in rendered
+    assert '<code class="language-c">' in rendered
+
+

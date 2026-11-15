@@ -15,6 +15,18 @@ from docforge.models import (
     ChunkCacheEntry,
     CalloutBlock,
     CalloutType,
+    InlineType,
+    StrInline,
+    EmphInline,
+    StrongInline,
+    CodeInline,
+    MathInline,
+    LinkInline,
+    LinebreakInline,
+    GridBlock,
+    ListItem,
+    TableCell,
+    CodeBlock,
 )
 
 
@@ -97,4 +109,75 @@ def test_callout_block_normalization_and_fallback():
     assert CalloutBlock(page=1, callout_type="", content="c").callout_type == CalloutType.NOTE
     assert CalloutBlock(page=1, callout_type=None, content="c").callout_type == CalloutType.NOTE
     assert CalloutBlock(page=1, content="c").callout_type == CalloutType.NOTE
+
+
+def test_typed_inlines_validation_and_synthesis():
+    """Verify Issue #28: Typed Inline hierarchy model validation and synthesis."""
+    inlines = [
+        StrInline(text="Heading with "),
+        StrongInline(text="bold"),
+        StrInline(text=" and "),
+        MathInline(content=r"\sqrt{x}"),
+        LinkInline(text="documentation", target_url="https://example.org"),
+    ]
+    h = HeadingBlock(page=1, level=1, inlines=inlines)
+    assert "Heading with **bold** and $\\sqrt{x}$[documentation](https://example.org)" in h.content
+    assert h.slug.startswith("heading-with-bold")
+
+    p = ParagraphBlock(
+        page=1,
+        inlines=[
+            StrInline(text="Some "),
+            EmphInline(text="italic"),
+            StrInline(text=" and "),
+            CodeInline(code="x = 42"),
+            LinebreakInline(),
+            StrInline(text="next line"),
+        ],
+    )
+    assert p.content == "Some *italic* and `x = 42`\nnext line"
+    assert len(p.inlines) == 6
+    assert p.inlines[1].type == InlineType.EMPH
+    assert p.inlines[3].type == InlineType.CODE
+
+
+def test_grid_block_and_structured_list_item_and_table_cell():
+    """Verify GridBlock, ListItem child blocks, and TableCell inlines."""
+    # 1. ListItem with child blocks and inlines
+    item = ListItem(
+        inlines=[StrInline(text="Question 5 preamble:")],
+        blocks=[
+            CodeBlock(page=1, language="c", content='for (int i = 0; i < 10; i++) printf("%d", i);'),
+            ParagraphBlock(page=1, content="Output question."),
+        ],
+    )
+    assert "Question 5 preamble:" in item.content
+    assert "```c" in item.content
+    assert "Output question." in item.content
+    assert len(item.blocks) == 2
+
+    # 2. TableCell with inlines
+    cell = TableCell(
+        inlines=[MathInline(content=r"\theta_0"), StrInline(text=" parameter")],
+        colspan=2,
+    )
+    assert cell.content == r"$\theta_0$ parameter"
+    assert cell.colspan == 2
+
+    # 3. GridBlock
+    grid = GridBlock(
+        page=1,
+        columns=2,
+        cells=[
+            [ParagraphBlock(page=1, content="Col A")],
+            [ParagraphBlock(page=1, content="Col B")],
+        ],
+        caption="Side-by-side Layout",
+    )
+    assert grid.type == BlockType.GRID
+    assert grid.columns == 2
+    assert len(grid.cells) == 2
+    assert grid.caption == "Side-by-side Layout"
+
+
 

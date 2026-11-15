@@ -43,6 +43,54 @@ struct BoundingBox {
     invariant: x0 >= 0 and y0 >= 0
 }
 
+enum InlineType {
+    STR = "str"
+    EMPH = "emph"
+    STRONG = "strong"
+    CODE = "code"
+    MATH = "math"
+    LINK = "link"
+    LINEBREAK = "linebreak"
+}
+
+struct StrInline {
+    type: InlineType = InlineType.STR
+    text: String
+}
+
+struct EmphInline {
+    type: InlineType = InlineType.EMPH
+    text: String
+}
+
+struct StrongInline {
+    type: InlineType = InlineType.STRONG
+    text: String
+}
+
+struct CodeInline {
+    type: InlineType = InlineType.CODE
+    code: String
+}
+
+struct MathInline {
+    type: InlineType = InlineType.MATH
+    content: String          # LaTeX syntax
+    math_mode: String = "inline"
+}
+
+struct LinkInline {
+    type: InlineType = InlineType.LINK
+    target_url: String
+    text: String
+}
+
+struct LinebreakInline {
+    type: InlineType = InlineType.LINEBREAK
+}
+
+type Inline = StrInline | EmphInline | StrongInline | CodeInline | MathInline | LinkInline | LinebreakInline
+
 struct BaseBlock {
     id: Optional[String]     # Unique element slug or anchor identifier (e.g., "sec-intro-1")
     type: BlockType          # Block discriminator
@@ -54,17 +102,19 @@ struct BaseBlock {
 struct HeadingBlock extends BaseBlock {
     type: BlockType = BlockType.HEADING
     level: Integer           # Heading level (1 to 6)
-    content: String          # Heading text content (clean unformatted or inline markdown)
-    slug: String             # URL-safe anchor slug (e.g., "11-system-overview")
+    content: String = ""     # Heading text content (clean unformatted or inline markdown)
+    slug: String = ""        # URL-safe anchor slug (e.g., "11-system-overview")
+    inlines: List[Inline] = [] # Optional structured inline nodes
 
     invariant: level >= 1 and level <= 6
-    invariant: length(content) > 0
+    invariant: length(content) > 0 or length(inlines) > 0
 }
 
 struct ParagraphBlock extends BaseBlock {
     type: BlockType = BlockType.PARAGRAPH
-    content: String          # Paragraph body text with inline markdown (bold, italic, links)
+    content: String = ""     # Paragraph body text with inline markdown (bold, italic, links)
     is_continuation: Boolean = false # True if this block was stitched from a previous page
+    inlines: List[Inline] = [] # Optional structured inline nodes
 }
 
 struct ListItem {
@@ -90,13 +140,13 @@ struct TableCell {
 
 struct TableBlock extends BaseBlock {
     type: BlockType = BlockType.TABLE
-    header: List[String]     # Column headers for standard rectangular tables
-    rows: List[List[String]] # Row cell values
+    header: List[String] = [] # Column headers for standard rectangular tables
+    rows: List[List[String]] = [] # Row cell values
     complex_cells: Optional[List[List[TableCell]]] = None # Present when cell merges exist
     caption: Optional[String] = None # Optional table title or caption
     raw_html: Optional[String] = None # Fallback HTML string for complex colspans/rowspans
 
-    invariant: length(header) > 0 or (complex_cells != None and length(complex_cells) > 0)
+    invariant: length(header) > 0 or length(rows) > 0 or (complex_cells != None and length(complex_cells) > 0) or raw_html != None
 }
 
 struct CodeBlock extends BaseBlock {

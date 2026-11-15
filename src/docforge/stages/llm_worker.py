@@ -28,15 +28,25 @@ from docforge.models.ast import (
     CALLOUT_SYNONYMS,
     normalize_callout_type,
     CodeBlock,
+    CodeInline,
     DocumentChunkAST,
+    EmphInline,
     HeadingBlock,
     ImageBlock,
+    Inline,
+    LinebreakInline,
+    LinkInline,
     ListBlock,
     ListItem,
     MathBlock,
+    MathInline,
     ParagraphBlock,
+    StrInline,
+    StrongInline,
     TableBlock,
+    TableCell,
     ThematicBreakBlock,
+    GridBlock,
 )
 from docforge.models.cli_options import LlmConfig
 from docforge.models.pipeline import AssetRecord, PageImageRecord, PageTextRecord
@@ -84,6 +94,83 @@ def validate_api_key_for_model(config: LlmConfig) -> None:
             raise MissingApiKeyException(f"Error: GEMINI_API_KEY is required for model '{config.model_name}'")
 
 
+INLINE_TOKEN_REGEX = re.compile(
+    r"(\$(?P<math>[^\$]+)\$)"
+    r"|(\[(?P<link_text>[^\]]+)\]\((?P<link_url>[^)]+)\))"
+    r"|(\*\*(?P<strong>[^*]+)\*\*)"
+    r"|(\*(?P<emph>[^*]+)\*)"
+    r"|(`(?P<code>[^`]+)`)"
+    r"|(?P<linebreak>\n)"
+)
+
+
+def parse_inline_dict(d: dict) -> Optional[Inline]:
+    """Convert a dictionary to a typed Inline model."""
+    if not isinstance(d, dict):
+        return StrInline(text=str(d))
+    itype = str(d.get("type", "str")).lower()
+    if itype == "math":
+        return MathInline(content=str(d.get("content", "")))
+    elif itype == "code":
+        return CodeInline(code=str(d.get("code", d.get("text", ""))))
+    elif itype == "strong":
+        return StrongInline(text=str(d.get("text", "")))
+    elif itype == "emph":
+        return EmphInline(text=str(d.get("text", "")))
+    elif itype == "link":
+        return LinkInline(
+            text=str(d.get("text", "")),
+            target_url=str(d.get("target_url", d.get("url", ""))),
+        )
+    elif itype == "linebreak":
+        return LinebreakInline()
+    else:
+        return StrInline(text=str(d.get("text", "")))
+
+
+def parse_markdown_inlines(text: str) -> List[Inline]:
+    """Parse inline formatting in raw CommonMark string into typed Inline AST nodes."""
+    if not text:
+        return []
+    inlines: List[Inline] = []
+    last_idx = 0
+    for match in INLINE_TOKEN_REGEX.finditer(text):
+        start, end = match.span()
+        if start > last_idx:
+            inlines.append(StrInline(text=text[last_idx:start]))
+        m_dict = match.groupdict()
+        if m_dict.get("math"):
+            inlines.append(MathInline(content=m_dict["math"]))
+        elif m_dict.get("link_text"):
+            inlines.append(LinkInline(text=m_dict["link_text"], target_url=m_dict["link_url"]))
+        elif m_dict.get("strong"):
+            inlines.append(StrongInline(text=m_dict["strong"]))
+        elif m_dict.get("emph"):
+            inlines.append(EmphInline(text=m_dict["emph"]))
+        elif m_dict.get("code"):
+            inlines.append(CodeInline(code=m_dict["code"]))
+        elif m_dict.get("linebreak"):
+            inlines.append(LinebreakInline())
+        last_idx = end
+    if last_idx < len(text):
+        inlines.append(StrInline(text=text[last_idx:]))
+    return inlines
+
+
+def resolve_inlines(raw_inlines: Any, raw_content: str) -> List[Inline]:
+    """Resolve inlines from explicit JSON inlines list or fallback markdown parsing."""
+    if raw_inlines and isinstance(raw_inlines, list):
+        parsed = []
+        for itm in raw_inlines:
+            inl = parse_inline_dict(itm)
+            if inl:
+                parsed.append(inl)
+        return parsed
+    if raw_content:
+        return parse_markdown_inlines(raw_content)
+    return []
+
+
 def build_system_prompt(custom_instructions: Optional[str] = None) -> str:
     """Construct system prompt enforcing structured JSON and CommonMark rules."""
     base_prompt = """You are a high-fidelity document structure parser.
@@ -101,15 +188,19 @@ Output a single JSON object conforming to this schema:
 }
 
 Block-specific field definitions:
-- "heading": "level" (1-6), "content" (string), "slug" (kebab-case anchor)
-- "paragraph": "content" (CommonMark text)
-- "list": "ordered" (true/false), "items": [{"content": string}]
-- "table": "header": [string], "rows": [[string]], "caption": optional string, "raw_html": optional html table
+- "heading": "level" (1-6), "content" (string), "slug" (kebab-case anchor), "inlines": optional [inline]
+- "paragraph": "content" (CommonMark text), "inlines": optional [inline]
+- "list": "ordered" (true/false), "items": [{"content": string, "inlines": optional [inline], "blocks": optional [block]}]
+- "table": "header": [string], "rows": [[string]], "caption": optional string, "complex_cells": optional [[cell]], "raw_html": optional html table
+- "grid": "columns" (integer e.g. 2), "cells": [[block, ...], [block, ...]] (for multi-column layouts, side-by-side questions or parallel grammars)
 - "code": "content" (string), "language" (string), "caption": optional string
 - "math": "content" (LaTeX syntax without $), "math_mode": "inline" | "block"
 - "image": "asset_path" (must match available assets), "alt_text" (string), "caption": optional string
 - "callout": "callout_type" ("NOTE" | "TIP" | "IMPORTANT" | "WARNING" | "CAUTION"), "content" (string)
 - "thematic_break": (no extra fields)
+
+Inline structure for "inlines":
+[{"type": "str", "text": "..."} | {"type": "math", "content": "..."} | {"type": "code", "code": "..."} | {"type": "strong", "text": "..."} | {"type": "emph", "text": "..."} | {"type": "link", "text": "...", "target_url": "..."} | {"type": "linebreak"}]
 
 IMPORTANT:
 1. Formulas must be transcribed into clean standard LaTeX.
@@ -304,115 +395,212 @@ def parse_and_validate_response(
             if data is None:
                 raise
 
+def _parse_block(b: Dict[str, Any], chunk_index: int, default_page: int, i: Any) -> Optional[Block]:
+    """Parse a single block dictionary into a typed Block model."""
+    if not isinstance(b, dict):
+        return None
+    b_type = b.get("type")
+    page = b.get("page", default_page)
+    b_id = b.get("id") or f"blk_c{chunk_index}_p{page}_{i}"
+
+    if b_type == "heading":
+        raw_content = str(b.get("content", ""))
+        inlines = resolve_inlines(b.get("inlines"), raw_content)
+        slug = b.get("slug") or re.sub(r"[^\w\s-]", "", raw_content).lower().replace(" ", "-")
+        return HeadingBlock(
+            id=b_id,
+            page=page,
+            level=max(1, min(6, int(b.get("level", 1)))),
+            content=raw_content,
+            slug=slug or f"heading-{i}",
+            inlines=inlines,
+        )
+    elif b_type == "paragraph":
+        raw_content = str(b.get("content", ""))
+        inlines = resolve_inlines(b.get("inlines"), raw_content)
+        return ParagraphBlock(
+            id=b_id,
+            page=page,
+            content=raw_content,
+            is_continuation=bool(b.get("is_continuation", False)),
+            inlines=inlines,
+        )
+    elif b_type == "list":
+        items = []
+        for j, it in enumerate(b.get("items", [])):
+            if isinstance(it, dict):
+                raw_c = str(it.get("content", ""))
+                it_inlines = resolve_inlines(it.get("inlines"), raw_c)
+                it_blocks = []
+                for k, cb in enumerate(it.get("blocks", [])):
+                    parsed_cb = _parse_block(cb, chunk_index, page, f"{i}_{j}_{k}")
+                    if parsed_cb:
+                        it_blocks.append(parsed_cb)
+                sub_items = [
+                    ListItem(content=str(s.get("content", ""))) if isinstance(s, dict) else ListItem(content=str(s))
+                    for s in it.get("sub_items", [])
+                ]
+                items.append(
+                    ListItem(
+                        content=raw_c,
+                        inlines=it_inlines,
+                        blocks=it_blocks,
+                        sub_items=sub_items,
+                    )
+                )
+            else:
+                raw_s = str(it)
+                it_inlines = resolve_inlines(None, raw_s)
+                items.append(ListItem(content=raw_s, inlines=it_inlines))
+        if not items:
+            items = [ListItem(content="")]
+        return ListBlock(
+            id=b_id,
+            page=page,
+            ordered=bool(b.get("ordered", False)),
+            start_index=b.get("start_index", 1),
+            items=items,
+        )
+    elif b_type == "table":
+        raw_complex = b.get("complex_cells")
+        parsed_complex = None
+        if raw_complex and isinstance(raw_complex, list):
+            parsed_complex = []
+            for row_data in raw_complex:
+                if isinstance(row_data, list):
+                    row_cells = []
+                    for cell_data in row_data:
+                        if isinstance(cell_data, dict):
+                            c_content = str(cell_data.get("content", ""))
+                            c_inlines = resolve_inlines(cell_data.get("inlines"), c_content)
+                            row_cells.append(
+                                TableCell(
+                                    content=c_content,
+                                    inlines=c_inlines,
+                                    colspan=int(cell_data.get("colspan", 1)) if str(cell_data.get("colspan", "1")).isdigit() else 1,
+                                    rowspan=int(cell_data.get("rowspan", 1)) if str(cell_data.get("rowspan", "1")).isdigit() else 1,
+                                    align=cell_data.get("align", "left"),
+                                )
+                            )
+                        elif isinstance(cell_data, str):
+                            row_cells.append(TableCell(content=cell_data, inlines=resolve_inlines(None, cell_data)))
+                    parsed_complex.append(row_cells)
+
+        return TableBlock(
+            id=b_id,
+            page=page,
+            header=b.get("header", []),
+            rows=b.get("rows", []),
+            complex_cells=parsed_complex,
+            caption=b.get("caption"),
+            raw_html=b.get("raw_html"),
+        )
+    elif b_type == "code":
+        return CodeBlock(
+            id=b_id,
+            page=page,
+            content=str(b.get("content", "")),
+            language=str(b.get("language", "")),
+            caption=b.get("caption"),
+        )
+    elif b_type == "math":
+        mmode = b.get("math_mode", "block")
+        if mmode == "display" or mmode not in ("inline", "block"):
+            mmode = "block"
+        return MathBlock(
+            id=b_id,
+            page=page,
+            content=str(b.get("content", "")),
+            math_mode=mmode,
+            equation_number=b.get("equation_number"),
+        )
+    elif b_type == "image":
+        return ImageBlock(
+            id=b_id,
+            page=page,
+            asset_path=str(b.get("asset_path", "assets/image.png")),
+            alt_text=str(b.get("alt_text", "")),
+            caption=b.get("caption"),
+            width_px=b.get("width_px"),
+            height_px=b.get("height_px"),
+        )
+    elif b_type == "callout":
+        raw_callout_type = b.get("callout_type")
+        title = b.get("title")
+        if isinstance(raw_callout_type, str) and raw_callout_type.strip():
+            raw_stripped = raw_callout_type.strip()
+            callout_type = normalize_callout_type(raw_stripped)
+            if not title and raw_stripped.upper() not in CALLOUT_SYNONYMS:
+                title = raw_stripped
+        else:
+            callout_type = CalloutType.NOTE
+
+        return CalloutBlock(
+            id=b_id,
+            page=page,
+            callout_type=callout_type,
+            title=title,
+            content=str(b.get("content", "") or ""),
+        )
+    elif b_type == "thematic_break":
+        return ThematicBreakBlock(id=b_id, page=page)
+    elif b_type == "grid":
+        raw_cells = b.get("cells", [])
+        parsed_grid_cells = []
+        for col_idx, col in enumerate(raw_cells):
+            if isinstance(col, list):
+                col_blocks = []
+                for blk_idx, cb in enumerate(col):
+                    parsed_cb = _parse_block(cb, chunk_index, page, f"{i}_{col_idx}_{blk_idx}")
+                    if parsed_cb:
+                        col_blocks.append(parsed_cb)
+                parsed_grid_cells.append(col_blocks)
+        cols = int(b.get("columns", max(len(parsed_grid_cells), 2)))
+        return GridBlock(
+            id=b_id,
+            page=page,
+            columns=cols,
+            cells=parsed_grid_cells,
+            caption=b.get("caption"),
+        )
+    return None
+
+
+def parse_and_validate_response(
+    raw_response: str,
+    chunk_index: int,
+    page_numbers: List[int],
+    model_name: Optional[str] = None,
+) -> DocumentChunkAST:
+    """Validate and parse raw LLM output into typed DocumentChunkAST."""
+    cleaned = raw_response.strip()
+    if cleaned.startswith("```json"):
+        cleaned = cleaned[7:]
+    elif cleaned.startswith("```"):
+        cleaned = cleaned[3:]
+    if cleaned.endswith("```"):
+        cleaned = cleaned[:-3]
+    cleaned = cleaned.strip()
+
+    # Attempt regex cleanup of invalid LaTeX escapes and trailing commas if json fails
+    try:
+        data = json.loads(cleaned, strict=False)
+    except json.JSONDecodeError:
+        cleaned_repaired = sanitize_json_text(cleaned)
+        try:
+            data = json.loads(cleaned_repaired, strict=False)
+        except json.JSONDecodeError:
+            data = repair_json_structure(cleaned)
+            if data is None:
+                raise
+
     raw_blocks = data.get("blocks", [])
     blocks: List[Block] = []
 
     for i, b in enumerate(raw_blocks):
-        b_type = b.get("type")
-        page = b.get("page", page_numbers[0])
-        b_id = b.get("id") or f"blk_c{chunk_index}_p{page}_{i}"
-
-        if b_type == "heading":
-            slug = b.get("slug") or re.sub(r"[^\w\s-]", "", b.get("content", "")).lower().replace(" ", "-")
-            blocks.append(
-                HeadingBlock(
-                    id=b_id,
-                    page=page,
-                    level=max(1, min(6, int(b.get("level", 1)))),
-                    content=str(b.get("content", "")),
-                    slug=slug or f"heading-{i}",
-                )
-            )
-        elif b_type == "paragraph":
-            blocks.append(
-                ParagraphBlock(
-                    id=b_id,
-                    page=page,
-                    content=str(b.get("content", "")),
-                    is_continuation=bool(b.get("is_continuation", False)),
-                )
-            )
-        elif b_type == "list":
-            items = [ListItem(content=str(it.get("content", ""))) if isinstance(it, dict) else ListItem(content=str(it)) for it in b.get("items", [])]
-            if not items:
-                items = [ListItem(content="")]
-            blocks.append(
-                ListBlock(
-                    id=b_id,
-                    page=page,
-                    ordered=bool(b.get("ordered", False)),
-                    start_index=b.get("start_index", 1),
-                    items=items,
-                )
-            )
-        elif b_type == "table":
-            blocks.append(
-                TableBlock(
-                    id=b_id,
-                    page=page,
-                    header=b.get("header", []),
-                    rows=b.get("rows", []),
-                    caption=b.get("caption"),
-                    raw_html=b.get("raw_html"),
-                )
-            )
-        elif b_type == "code":
-            blocks.append(
-                CodeBlock(
-                    id=b_id,
-                    page=page,
-                    content=str(b.get("content", "")),
-                    language=str(b.get("language", "")),
-                    caption=b.get("caption"),
-                )
-            )
-        elif b_type == "math":
-            mmode = b.get("math_mode", "block")
-            if mmode == "display" or mmode not in ("inline", "block"):
-                mmode = "block"
-            blocks.append(
-                MathBlock(
-                    id=b_id,
-                    page=page,
-                    content=str(b.get("content", "")),
-                    math_mode=mmode,
-                    equation_number=b.get("equation_number"),
-                )
-            )
-        elif b_type == "image":
-            blocks.append(
-                ImageBlock(
-                    id=b_id,
-                    page=page,
-                    asset_path=str(b.get("asset_path", "assets/image.png")),
-                    alt_text=str(b.get("alt_text", "")),
-                    caption=b.get("caption"),
-                    width_px=b.get("width_px"),
-                    height_px=b.get("height_px"),
-                )
-            )
-        elif b_type == "callout":
-            raw_callout_type = b.get("callout_type")
-            title = b.get("title")
-            if isinstance(raw_callout_type, str) and raw_callout_type.strip():
-                raw_stripped = raw_callout_type.strip()
-                callout_type = normalize_callout_type(raw_stripped)
-                if not title and raw_stripped.upper() not in CALLOUT_SYNONYMS:
-                    title = raw_stripped
-            else:
-                callout_type = CalloutType.NOTE
-
-            blocks.append(
-                CalloutBlock(
-                    id=b_id,
-                    page=page,
-                    callout_type=callout_type,
-                    title=title,
-                    content=str(b.get("content", "") or ""),
-                )
-            )
-        elif b_type == "thematic_break":
-            blocks.append(ThematicBreakBlock(id=b_id, page=page))
+        parsed = _parse_block(b, chunk_index, page_numbers[0], i)
+        if parsed:
+            blocks.append(parsed)
 
     return DocumentChunkAST(
         chunk_index=chunk_index,

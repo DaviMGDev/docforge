@@ -244,3 +244,104 @@ async def test_llm_truncation_raises_truncation_exception():
                 semaphore=semaphore,
             )
         assert "truncated" in str(exc_info.value).lower()
+
+
+def test_parse_and_validate_response_inlines():
+    """Verify Issue #28: LLM response parser produces typed Inline nodes."""
+    from docforge.models.ast import CodeInline, LinkInline, MathInline, StrongInline
+
+    payload = """
+    {
+      "blocks": [
+        {
+          "type": "heading",
+          "level": 2,
+          "content": "Algorithm Analysis with $O(n \\\\log n)$ and **Important** note"
+        },
+        {
+          "type": "paragraph",
+          "content": "Refer to `quicksort()` at [Repo](https://example.com/repo)."
+        },
+        {
+          "type": "paragraph",
+          "inlines": [
+            {"type": "str", "text": "Structured "},
+            {"type": "code", "code": "foo()"},
+            {"type": "str", "text": " with "},
+            {"type": "math", "content": "x^2"}
+          ]
+        }
+      ]
+    }
+    """
+    ast = parse_and_validate_response(
+        payload, chunk_index=0, page_numbers=[1], model_name="ollama/gemma4:cloud"
+    )
+    assert len(ast.blocks) == 3
+
+    h = ast.blocks[0]
+    assert any(isinstance(i, MathInline) for i in h.inlines)
+    assert any(isinstance(i, StrongInline) for i in h.inlines)
+
+    p1 = ast.blocks[1]
+    assert any(isinstance(i, CodeInline) for i in p1.inlines)
+    assert any(isinstance(i, LinkInline) for i in p1.inlines)
+
+    p2 = ast.blocks[2]
+    assert len(p2.inlines) == 4
+    assert isinstance(p2.inlines[1], CodeInline)
+    assert isinstance(p2.inlines[3], MathInline)
+
+
+def test_parse_and_validate_response_grid_and_nested_list_blocks():
+    """Verify GridBlock and structured ListItem child blocks parsing in llm_worker."""
+    from docforge.models.ast import GridBlock, ListBlock, CodeBlock
+
+    payload = """
+    {
+      "blocks": [
+        {
+          "type": "grid",
+          "columns": 2,
+          "cells": [
+            [
+              {"type": "paragraph", "content": "Column 1 text"}
+            ],
+            [
+              {"type": "code", "language": "python", "content": "print('Col 2')"}
+            ]
+          ]
+        },
+        {
+          "type": "list",
+          "ordered": true,
+          "start_index": 5,
+          "items": [
+            {
+              "content": "List item with embedded code block:",
+              "blocks": [
+                {"type": "code", "language": "c", "content": "int val = 42;"}
+              ]
+            }
+          ]
+        }
+      ]
+    }
+    """
+    ast = parse_and_validate_response(
+        payload, chunk_index=0, page_numbers=[1], model_name="ollama/gemma4:cloud"
+    )
+    assert len(ast.blocks) == 2
+
+    grid = ast.blocks[0]
+    assert isinstance(grid, GridBlock)
+    assert grid.columns == 2
+    assert len(grid.cells) == 2
+    assert isinstance(grid.cells[1][0], CodeBlock)
+
+    lst = ast.blocks[1]
+    assert isinstance(lst, ListBlock)
+    assert len(lst.items[0].blocks) == 1
+    assert isinstance(lst.items[0].blocks[0], CodeBlock)
+
+

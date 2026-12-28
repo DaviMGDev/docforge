@@ -27,15 +27,14 @@ from docforge.logging import get_logger
 from docforge.models.ast import DocumentAST, DocumentChunkAST, HeadingBlock
 from docforge.models.cli_options import CliConfig, OutputFormat
 from docforge.models.pipeline import (
-    AssetRecord,
     ChunkDefinition,
     DocumentClassification,
     PipelineMetrics,
 )
+from docforge.stages.async_extraction import ExtractionWorker
 from docforge.stages.classifier import build_bypass_chunk_ast, classify_chunk
 from docforge.stages.extract import (
     compute_file_sha256,
-    extract_chunk,
     extract_native_outline,
     open_pdf_document,
 )
@@ -75,10 +74,21 @@ class PipelineRunner:
         worker_callback: Optional[Callable[[int, str], None]] = None,
     ) -> tuple[DocumentAST, Optional[str], Optional[str]]:
         """Run the complete pipeline asynchronously."""
+        doc = open_pdf_document(self.config.input_pdf_path)
+        try:
+            return await self._run(doc, progress_callback, worker_callback)
+        finally:
+            doc.close()
+
+    async def _run(
+        self,
+        doc: fitz.Document,
+        progress_callback: Optional[Callable[[str, int, int], None]],
+        worker_callback: Optional[Callable[[int, str], None]],
+    ) -> tuple[DocumentAST, Optional[str], Optional[str]]:
         start_time = time.time()
 
-        # Step 1: Open PDF & inspect document
-        doc = open_pdf_document(self.config.input_pdf_path)
+        # Step 1: Inspect the document
         total_source_pages = len(doc)
         pdf_sha256 = compute_file_sha256(self.config.input_pdf_path)
         native_outline = extract_native_outline(doc)
@@ -121,7 +131,6 @@ class PipelineRunner:
 
         # Prepare worker concurrency
         semaphore = asyncio.Semaphore(self.config.concurrency.llm_concurrency)
-        dedup_table: Dict[str, AssetRecord] = {}
         completed_chunks: List[DocumentChunkAST] = []
 
         from collections import deque
@@ -130,25 +139,23 @@ class PipelineRunner:
         next_chunk_index = max([ch.chunk_index for ch in chunks], default=0) + 1
 
         tasks_in_flight: Dict[asyncio.Task, ChunkDefinition] = {}
+        extraction_worker: Optional[ExtractionWorker] = None
+        extraction_task: Optional[asyncio.Task] = None
+        extraction_chunk: Optional[ChunkDefinition] = None
         processed_count = 0
 
-        async def drain_completed(done_set: set[asyncio.Task]):
+        async def drain_completed(done_set: set[asyncio.Task], shutting_down: bool = False):
             nonlocal processed_count, total_work, next_chunk_index
+            first_error: Optional[BaseException] = None
             for t in done_set:
                 chunk = tasks_in_flight.pop(t)
                 if t in self._active_tasks:
                     self._active_tasks.remove(t)
                 try:
                     res_ast = t.result()
-                    completed_chunks.append(res_ast)
-                    cache_mgr.save_chunk_ast(res_ast)
-                    logger.debug(f"[CACHE SAVE] chunk {res_ast.chunk_index} saved to cache")
-                    chunk_range = (min(chunk.page_numbers), max(chunk.page_numbers))
-                    cache_mgr.purge_chunk_renders(chunk_range)
-                    processed_count += 1
-                    if progress_callback:
-                        progress_callback("chunks", processed_count, total_work)
                 except LlmTruncationException as trunc_err:
+                    if shutting_down:
+                        continue
                     chunk_range = (min(chunk.page_numbers), max(chunk.page_numbers))
                     cache_mgr.purge_chunk_renders(chunk_range)
                     if len(chunk.page_numbers) > 1:
@@ -179,15 +186,41 @@ class PipelineRunner:
                         work_queue.appendleft(c1)
                     else:
                         logger.error(f"[LLM FAILED] Single-page chunk {chunk.page_numbers[0]} exceeded token limit: {trunc_err}")
-                        raise LlmInferenceException(
+                        error = LlmInferenceException(
                             f"Page {chunk.page_numbers[0]} exceeded model maximum token capacity. "
                             f"Please increase --max-tokens."
-                        ) from trunc_err
+                        )
+                        error.__cause__ = trunc_err
+                        if first_error is None:
+                            first_error = error
+                except BaseException as exc:
+                    if first_error is None and not (self.interrupted and isinstance(exc, asyncio.CancelledError)):
+                        first_error = exc
+                else:
+                    try:
+                        cache_mgr.save_chunk_ast(res_ast)
+                        completed_chunks.append(res_ast)
+                        logger.debug(f"[CACHE SAVE] chunk {res_ast.chunk_index} saved to cache")
+                        chunk_range = (min(chunk.page_numbers), max(chunk.page_numbers))
+                        cache_mgr.purge_chunk_renders(chunk_range)
+                        processed_count += 1
+                        if progress_callback:
+                            progress_callback("chunks", processed_count, total_work)
+                    except BaseException as exc:
+                        if first_error is None:
+                            first_error = exc
+            if first_error is not None and not shutting_down:
+                raise first_error
 
         try:
-            while (work_queue or tasks_in_flight) and not self.interrupted:
-                # Dispatch tasks up to sliding window limit
-                while work_queue and len(tasks_in_flight) < self.config.concurrency.sliding_window_size and not self.interrupted:
+            while (work_queue or tasks_in_flight or extraction_task) and not self.interrupted:
+                # Only one extraction owns the worker's PDF and deduplication state.
+                while (
+                    work_queue
+                    and extraction_task is None
+                    and len(tasks_in_flight) < self.config.concurrency.sliding_window_size
+                    and not self.interrupted
+                ):
                     chunk = work_queue.popleft()
                     chunk_range = (min(chunk.page_numbers), max(chunk.page_numbers))
                     pages_desc = f"pages {chunk_range[0]}-{chunk_range[1]}"
@@ -208,17 +241,42 @@ class PipelineRunner:
 
                     # 2. Deterministic Extraction
                     chunk_render_dir = cache_mgr.get_chunk_render_dir(chunk_range)
-                    extraction_res = extract_chunk(
-                        doc=doc,
-                        chunk_index=chunk.chunk_index,
-                        page_numbers=chunk.page_numbers,
-                        cache_chunk_dir=chunk_render_dir,
-                        assets_dir=self.config.assets_dir_path,
-                        dedup_table=dedup_table,
-                        dpi=self.config.dpi,
+                    if extraction_worker is None:
+                        extraction_worker = ExtractionWorker()
+                    extraction_chunk = chunk
+                    extraction_task = asyncio.create_task(
+                        extraction_worker.extract(
+                            {
+                                "pdf_path": self.config.input_pdf_path,
+                                "chunk_index": chunk.chunk_index,
+                                "page_numbers": chunk.page_numbers,
+                                "cache_chunk_dir": chunk_render_dir,
+                                "assets_dir": self.config.assets_dir_path,
+                                "dpi": self.config.dpi,
+                            }
+                        )
                     )
+                    self._active_tasks.append(extraction_task)
+                    break
 
-                    # 3. Multimodal LLM worker task
+                waiters = set(tasks_in_flight)
+                if extraction_task is not None:
+                    waiters.add(extraction_task)
+                if not waiters:
+                    continue
+                done, _ = await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+                if self.interrupted:
+                    raise KeyboardInterrupt()
+                await drain_completed(done.intersection(tasks_in_flight))
+
+                if extraction_task is not None and extraction_task in done:
+                    self._active_tasks.remove(extraction_task)
+                    extraction_res = extraction_task.result()
+                    extraction_task = None
+                    chunk = extraction_chunk
+                    extraction_chunk = None
+                    if chunk is None:
+                        raise RuntimeError("Completed extraction has no associated chunk")
                     validate_api_key_for_model(self.config.llm)
                     task = asyncio.create_task(
                         process_chunk_with_llm(
@@ -235,27 +293,40 @@ class PipelineRunner:
                     self._active_tasks.append(task)
                     tasks_in_flight[task] = chunk
 
-                # Wait for running tasks
-                if tasks_in_flight:
-                    return_when = (
-                        asyncio.FIRST_COMPLETED
-                        if (work_queue or len(tasks_in_flight) >= self.config.concurrency.sliding_window_size)
-                        else asyncio.ALL_COMPLETED
-                    )
-                    done, _ = await asyncio.wait(list(tasks_in_flight.keys()), return_when=return_when)
-                    await drain_completed(done)
+            if self.interrupted:
+                raise KeyboardInterrupt()
+
+            if extraction_worker is not None:
+                await extraction_worker.stop()
+                extraction_worker.close_streams()
 
         except BaseException:
-            # Cleanly cancel all in-flight and active tasks to prevent leaked task warnings
-            all_pending = list(tasks_in_flight.keys()) + [t for t in self._active_tasks if not t.done()]
-            for t in all_pending:
-                t.cancel()
-            if all_pending:
-                await asyncio.gather(*all_pending, return_exceptions=True)
-            raise
+            async def cleanup() -> None:
+                for task in tasks_in_flight:
+                    if not task.done():
+                        task.cancel()
+                if extraction_worker is not None:
+                    await extraction_worker.stop(force=True)
+                if extraction_task is not None:
+                    await asyncio.gather(extraction_task, return_exceptions=True)
+                    if extraction_task in self._active_tasks:
+                        self._active_tasks.remove(extraction_task)
+                    if extraction_chunk is not None:
+                        cache_mgr.purge_chunk_renders((min(extraction_chunk.page_numbers), max(extraction_chunk.page_numbers)))
+                if tasks_in_flight:
+                    await asyncio.gather(*tasks_in_flight, return_exceptions=True)
+                    await drain_completed(set(tasks_in_flight), shutting_down=True)
+                if extraction_worker is not None:
+                    extraction_worker.close_streams()
 
-        if self.interrupted:
-            raise KeyboardInterrupt()
+            cleanup_task = asyncio.create_task(cleanup())
+            while not cleanup_task.done():
+                try:
+                    await asyncio.shield(cleanup_task)
+                except asyncio.CancelledError:
+                    continue
+            cleanup_task.result()
+            raise
 
         # Step 4: Stitch Chunks
         completed_chunks.sort(key=lambda c: min(c.page_range))
@@ -346,5 +417,4 @@ class PipelineRunner:
                 elif exporter.file_extension == ".json":
                     output_json_path = str(target_path)
 
-        doc.close()
         return stitched_ast, output_md_path, output_json_path

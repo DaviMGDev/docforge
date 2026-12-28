@@ -161,7 +161,7 @@ async def test_stage1_progress_tracks_selected_pages(tmp_path):
         blocks=[ParagraphBlock(page=2, content="Mock text")],
     )
 
-    with patch("docforge.pipeline.extract_chunk") as mock_extract, patch(
+    with patch("docforge.pipeline.ExtractionWorker.extract") as mock_extract, patch(
         "docforge.pipeline.process_chunk_with_llm", return_value=mock_ast
     ):
         mock_extract.return_value = ExtractionResult(

@@ -82,7 +82,7 @@ class ConcurrencyConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_invariants(self) -> ConcurrencyConfig:
-        if self.sliding_window_size < self.llm_concurrency:
+        if "sliding_window_size" not in self.model_fields_set or self.sliding_window_size < self.llm_concurrency:
             self.sliding_window_size = self.llm_concurrency * 2
         return self
 
